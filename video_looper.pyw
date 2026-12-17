@@ -1,8 +1,7 @@
 """Video Looper: repeat a video until it fills a chosen length, up to 6 hours.
 
 Double-click to run. Needs Python 3 and FFmpeg (ffmpeg and ffprobe on PATH).
-The video is copied, so it is fast and loses no quality. Saving in another format
-converts the clip once, only if that format needs it.
+The clip is prepared once and then copied, however long the final video is.
 """
 
 import json
@@ -15,7 +14,8 @@ import threading
 import tkinter as tk
 import webbrowser
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -24,9 +24,8 @@ MAX_SECONDS = 6 * 60 * 60
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 YOUTUBE_UPLOAD = "https://www.youtube.com/upload"
 SETTINGS = Path.home() / ".video_looper.json"
-# FFmpeg drops frames each time it restarts one of these, so they are repeated
-# from an MKV copy of the clip instead.
-UNSAFE_TO_REPEAT = (".mpg", ".mpeg", ".ts", ".mts", ".m2ts")
+BLEND_SECONDS = 1  # How long the end of a clip takes to dissolve into its start.
+SAMPLE_RATE = 48000
 VIDEO_TYPES = ("*.mp4 *.mov *.mkv *.webm *.avi *.wmv *.flv *.mpg *.mpeg *.m4v "
                "*.ts *.mts *.m2ts *.3gp")
 
@@ -44,7 +43,6 @@ class Format:
     """A file type to save as: what it can hold, and how to convert to it."""
     suffix: str
     video_codecs: tuple  # Empty means any.
-    audio_codecs: tuple
     video_encoder: tuple
     audio_encoder: tuple
 
@@ -53,22 +51,21 @@ H264 = ("libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p")
 AAC = ("aac", "-b:a", "192k")
 SAME = "Same as original"
 FORMATS = {
-    "MP4": Format(".mp4", ("h264", "hevc", "av1", "mpeg4"), ("aac", "mp3"), H264, AAC),
-    "MOV": Format(".mov", ("h264", "hevc", "mpeg4", "prores"),
-                  ("aac", "mp3", "alac", "pcm_s16le", "pcm_s24le"), H264, AAC),
-    "MKV": Format(".mkv", (), (), H264, AAC),
-    "WebM": Format(".webm", ("vp8", "vp9", "av1"), ("opus", "vorbis"),
+    "MP4": Format(".mp4", ("h264", "hevc", "av1", "mpeg4"), H264, AAC),
+    "MOV": Format(".mov", ("h264", "hevc", "mpeg4", "prores"), H264, AAC),
+    "MKV": Format(".mkv", (), H264, AAC),
+    "WebM": Format(".webm", ("vp8", "vp9", "av1"),
                    ("libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1",
                     "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"),
                    ("libopus", "-b:a", "160k", "-ac", "2")),
-    "AVI": Format(".avi", ("mpeg4", "mjpeg"), ("mp3", "ac3", "pcm_s16le"),
+    "AVI": Format(".avi", ("mpeg4", "mjpeg"),
                   ("mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p"),
                   ("libmp3lame", "-b:a", "192k", "-ac", "2")),
-    "WMV": Format(".wmv", ("wmv1", "wmv2", "wmv3", "vc1"), ("wmav1", "wmav2", "wmapro"),
+    "WMV": Format(".wmv", ("wmv1", "wmv2", "wmv3", "vc1"),
                   ("wmv2", "-q:v", "2", "-pix_fmt", "yuv420p"),
                   ("wmav2", "-b:a", "192k", "-ar", "44100", "-ac", "2")),
-    "FLV": Format(".flv", ("h264",), ("aac",), H264, AAC),
-    "MPG": Format(".mpg", ("mpeg1video", "mpeg2video"), ("mp2",),
+    "FLV": Format(".flv", ("h264",), H264, AAC),
+    "MPG": Format(".mpg", ("mpeg1video", "mpeg2video"),
                   ("mpeg2video", "-q:v", "2", "-maxrate", "15M", "-bufsize", "1835k",
                    "-pix_fmt", "yuv420p"),
                   ("mp2", "-b:a", "192k", "-ac", "2")),
@@ -80,19 +77,18 @@ class VideoInfo:
     seconds: float
     video_codec: str
     audio_codec: str | None
+    audio_seconds: float | None  # Not every file says.
 
-    def fits(self, target):
-        """Return whether the video and the audio can be kept as they are."""
-        return (not target.video_codecs or self.video_codec in target.video_codecs,
-                self.audio_codec is None or not target.audio_codecs
-                or self.audio_codec in target.audio_codecs)
+    def video_fits(self, target):
+        """Return whether the picture can be kept as it is."""
+        return not target.video_codecs or self.video_codec in target.video_codecs
 
 
 def read_video(path):
     """Return the length and codecs of a video."""
     result = subprocess.run(
         ["ffprobe", "-v", "error",
-         "-show_entries", "format=duration:stream=codec_type,codec_name"
+         "-show_entries", "format=duration:stream=codec_type,codec_name,duration"
          ":stream_disposition=attached_pic", "-of", "json", str(path)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=NO_WINDOW,
@@ -102,17 +98,20 @@ def read_video(path):
         seconds = float(info["format"]["duration"])
     except (ValueError, KeyError):
         raise LoopError("That file could not be read as a video.") from None
-    video = audio = None
+    video = audio = audio_seconds = None
     for stream in info.get("streams", []):
         name = stream.get("codec_name", "unknown")
         if stream.get("codec_type") == "video":
             if not stream.get("disposition", {}).get("attached_pic"):
                 video = video or name
         elif stream.get("codec_type") == "audio":
-            audio = audio or name
+            if audio is None:
+                audio = name
+                if "duration" in stream:
+                    audio_seconds = float(stream["duration"])
     if not video or seconds <= 0:
         raise LoopError("That file has no video in it.")
-    return VideoInfo(seconds, video, audio)
+    return VideoInfo(seconds, video, audio, audio_seconds)
 
 
 def estimated_size(source, source_seconds, target_seconds):
@@ -183,68 +182,169 @@ def run_ffmpeg(arguments, seconds, on_progress, cancel):
             raise LoopError("FFmpeg could not make this video.\n\n" + "\n".join(lines[-4:]))
 
 
-def convert_clip(source, info, target, clip, on_progress, cancel):
-    """Write one copy of `source` to `clip`, re-encoding only what does not fit."""
-    def convert(keep_video, keep_audio):
-        video = ("copy",) if keep_video else (
-            *target.video_encoder, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2")
-        audio = ("copy",) if keep_audio else target.audio_encoder
-        run_ffmpeg(["-i", str(source), "-map", "0:V:0", "-map", "0:a:0?",
-                    "-c:v", *video, "-c:a", *audio, clip],
+def format_for(suffix):
+    """Return the format to re-encode to when keeping a file's own type."""
+    suffix = {".mpeg": ".mpg"}.get(suffix.lower(), suffix.lower())
+    for target in FORMATS.values():
+        if target.suffix == suffix:
+            return target
+    return FORMATS["MP4"]
+
+
+def video_timing(path):
+    """Return the exact length of a video's picture, and its frame rate."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+         "stream=avg_frame_rate,r_frame_rate:packet=pts_time,dts_time,duration_time",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=NO_WINDOW,
+    )
+    info = json.loads(result.stdout or "{}")
+    # Some AVI files only give the order frames are decoded in, which is close enough.
+    frames = [(float(p.get("pts_time", p.get("dts_time"))), p.get("duration_time"))
+              for p in info.get("packets", []) if "pts_time" in p or "dts_time" in p]
+    rate = Fraction(0)
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        top, _, bottom = info.get("streams", [{}])[0].get(key, "0/0").partition("/")
+        if int(top) and int(bottom or 1):
+            rate = Fraction(int(top), int(bottom or 1))
+            break
+    if not frames or not rate:
+        raise LoopError("The timing of that video could not be read.")
+    first, last = min(frames), max(frames)
+    return last[0] - first[0] + float(last[1] or 1 / rate), rate
+
+
+def blend_filters(seconds, rate, has_audio):
+    """Build filters that dissolve the end of a clip into its beginning.
+
+    The result starts a moment into the clip and ends on the frame just before
+    that, so repeating it shows no join. Returns the filters and new length.
+    """
+    if rate > 60:
+        rate = Fraction(60)
+    frames = int(seconds * rate) - 1
+    fade = min(round(BLEND_SECONDS * rate), frames // 4)
+    if fade < 2:
+        raise LoopError("That video is too short to blend. Turn blending off and try again.")
+    filters = [
+        f"[0:V:0]setpts=PTS-STARTPTS,fps={rate},scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+        "setsar=1,split=3[v1][v2][v3]",
+        f"[v1]trim=start_frame={fade}:end_frame={frames - fade},setpts=PTS-STARTPTS[body]",
+        f"[v2]trim=start_frame={frames - fade}:end_frame={frames},setpts=PTS-STARTPTS[tail]",
+        f"[v3]trim=end_frame={fade},setpts=PTS-STARTPTS[head]",
+        f"[tail][head]blend=all_expr='A+(B-A)*(N+1)/{fade + 1}'[join]",
+        "[body][join]concat=n=2:v=1:a=0[video]",
+    ]
+    if has_audio:
+        end, start = round(frames / rate * SAMPLE_RATE), round(fade / rate * SAMPLE_RATE)
+        filters += [
+            f"[0:a:0]aresample={SAMPLE_RATE}:async=1:first_pts=0,apad,"
+            f"atrim=end_sample={end},asplit=3[a1][a2][a3]",
+            f"[a1]atrim=start_sample={start}:end_sample={end - start},"
+            "asetpts=PTS-STARTPTS[abody]",
+            f"[a2]atrim=start_sample={end - start},asetpts=PTS-STARTPTS[atail]",
+            f"[a3]atrim=end_sample={start},asetpts=PTS-STARTPTS[ahead]",
+            f"[atail][ahead]acrossfade=ns={start}:c1=qsin:c2=qsin[ajoin]",
+            "[abody][ajoin]concat=n=2:v=0:a=1[audio]",
+        ]
+    return ";".join(filters), float((frames - fade) / rate)
+
+
+def prepare_picture_and_sound(source, info, target, blend, picture, sound,
+                              on_progress, cancel):
+    """Split one pass of the clip into `picture` and `sound` files of equal length.
+
+    Returns that length. The sound is kept uncompressed so that its copies can
+    meet without the short silence compressed sound has at each end.
+    """
+    has_audio = info.audio_codec is not None
+    if blend:
+        seconds, rate = video_timing(source)
+        if info.audio_seconds and 0 < seconds - info.audio_seconds < 0.5:
+            seconds = info.audio_seconds  # Don't blend in silence left at the end.
+        filters, length = blend_filters(seconds, rate, has_audio)
+        arguments = ["-i", str(source), "-filter_complex", filters,
+                     "-map", "[video]", "-c:v", *target.video_encoder, picture]
+        if has_audio:
+            arguments += ["-map", "[audio]", "-c:a", "pcm_s16le", sound]
+        run_ffmpeg(arguments, length, on_progress, cancel)
+        return length
+
+    def convert(codec):
+        run_ffmpeg(["-i", str(source), "-map", "0:V:0", "-c:v", *codec, picture],
                    info.seconds, on_progress, cancel)
 
-    keep = info.fits(target)
-    try:
-        convert(*keep)
-    except LoopError:
-        if not any(keep):
-            raise
-        convert(False, False)  # Some files cannot be moved over as they are.
+    encoder = (*target.video_encoder, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    if info.video_fits(target):
+        try:
+            convert(("copy",))
+        except LoopError:
+            convert(encoder)  # Some files cannot be moved over as they are.
+    else:
+        convert(encoder)
+    length, _ = video_timing(picture)
+    if has_audio:
+        samples = round(length * SAMPLE_RATE)
+        run_ffmpeg(["-i", str(source), "-map", "0:a:0", "-af",
+                    f"aresample={SAMPLE_RATE}:async=1:first_pts=0,apad,"
+                    f"atrim=end_sample={samples}", "-c:a", "pcm_s16le", sound],
+                   length, on_progress, cancel)
+    return length
 
 
-def loop_video(source, output, target_seconds, target=None,
+def loop_video(source, output, target_seconds, target=None, blend=True,
                on_progress=lambda stage, fraction: None, cancel=None):
     """Write `source`, repeated to last `target_seconds`, to `output`.
 
-    With a `target` format, the clip is converted once and then repeated, so a
-    long video takes no more converting than a short one.
+    The picture is prepared once and then copied, so a long video takes little
+    more work than a short one. With `blend`, the end of the clip dissolves into
+    its beginning. `target` is the format to save in, or None to keep the same.
     """
     output = Path(output)
     folder = output.resolve().parent
     cancel = cancel or threading.Event()
     info = read_video(source)
     check_request(source, output, info.seconds, target_seconds)
+    if target is None or Path(source).suffix.lower() == target.suffix:
+        target = format_for(output.suffix)
+        if not blend:
+            target = replace(target, video_codecs=())  # Keep the picture untouched.
     # Copying stops at a whole frame, which can land slightly past the request.
     # Aim a little short at the limit so the result never exceeds 6 hours.
     copy_seconds = min(target_seconds, MAX_SECONDS - 0.5)
 
-    def repeat(clip, clip_seconds):
-        check_disk_space(clip, clip_seconds, target_seconds, folder)
-        with working_file(folder, output.suffix) as partial:
-            run_ffmpeg(["-stream_loop", "-1", "-i", str(clip),
-                        "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy",
-                        "-t", str(copy_seconds), partial],
-                       target_seconds,
-                       lambda fraction: on_progress("Creating the looped video", fraction),
-                       cancel)
-            os.replace(partial, output)
+    with (working_file(folder, ".nut") as picture, working_file(folder, ".w64") as sound,
+          working_file(folder, ".txt") as playlist,
+          working_file(folder, output.suffix) as partial):
+        length = prepare_picture_and_sound(
+            source, info, target, blend, picture, sound,
+            lambda fraction: on_progress("Preparing the clip", fraction), cancel)
+        check_disk_space(picture, length, target_seconds, folder)
 
-    clip_suffix = output.suffix
-    if output.suffix.lower() in UNSAFE_TO_REPEAT:
-        clip_suffix = ".mkv"
-    if target is None or Path(source).suffix.lower() == target.suffix:
-        if clip_suffix == output.suffix:
-            repeat(source, info.seconds)
-            return
-        target = FORMATS["MKV"]  # Keeps any video and audio as they are.
-    with working_file(folder, clip_suffix) as clip:
-        convert_clip(source, info, target, clip,
-                     lambda fraction: on_progress("Preparing the clip", fraction), cancel)
-        repeat(clip, read_video(clip).seconds)
+        # Giving the exact length of each copy makes the next one start right on
+        # time. FFmpeg's own repeat option holds the picture for an extra frame.
+        entry = f"file '{Path(picture).name}'\nduration {length:.6f}\n"
+        Path(playlist).write_text(
+            "ffconcat version 1.0\n" + entry * (int(target_seconds / length) + 2),
+            encoding="utf-8")
+        arguments = ["-f", "concat", "-safe", "0", "-i", playlist]
+        if info.audio_codec is not None:
+            arguments += ["-stream_loop", "-1", "-i", sound,
+                          "-map", "1:a:0", "-c:a", *target.audio_encoder]
+        arguments += ["-map", "0:v:0", "-c:v", "copy"]
+        if output.suffix.lower() in (".mp4", ".mov", ".m4v"):
+            if read_video(picture).video_codec == "hevc":
+                arguments += ["-tag:v", "hvc1"]  # Apple players need this label.
+        run_ffmpeg([*arguments, "-t", str(copy_seconds), partial], target_seconds,
+                   lambda fraction: on_progress("Creating the looped video", fraction),
+                   cancel)
+        os.replace(partial, output)
 
 
 def load_settings():
-    """Return the save folder and format chosen last time, or the defaults."""
+    """Return the save folder, format and blending chosen last time, or the defaults."""
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -256,13 +356,15 @@ def load_settings():
         videos = Path.home() / "Videos"
         folder = videos if videos.is_dir() else Path.home()
     chosen = saved.get("format")
-    return folder, chosen if chosen in list(FORMATS) else SAME
+    chosen = chosen if chosen in list(FORMATS) else SAME
+    return folder, chosen, saved.get("blend") is not False
 
 
-def save_settings(folder, chosen_format):
+def save_settings(folder, chosen_format, blend):
     try:
         SETTINGS.write_text(
-            json.dumps({"save_folder": str(folder), "format": chosen_format}),
+            json.dumps({"save_folder": str(folder), "format": chosen_format,
+                        "blend": blend}),
             encoding="utf-8")
     except OSError:
         pass  # The choices still apply until the app is closed.
@@ -302,7 +404,7 @@ class App:
         self.source = None
         self.finished = None
         self.info = None
-        self.save_folder, chosen_format = load_settings()
+        self.save_folder, chosen_format, blend = load_settings()
         self.running = False
         self.closing = False
         self.cancel = threading.Event()
@@ -344,15 +446,21 @@ class App:
             frame, textvariable=self.format, values=[SAME, *FORMATS],
             state="readonly", width=18)
         self.format_box.grid(row=3, column=1, padx=(12, 0), pady=(0, 16), sticky="w")
-        self.format_box.bind("<<ComboboxSelected>>", self.change_format)
+        self.format_box.bind("<<ComboboxSelected>>", self.change_option)
+
+        self.blend = tk.BooleanVar(value=blend)
+        self.blend_box = ttk.Checkbutton(
+            frame, text="Blend the end into the start, so the join doesn't show",
+            variable=self.blend, command=self.change_option)
+        self.blend_box.grid(row=4, column=0, columnspan=2, pady=(0, 16), sticky="w")
 
         self.status = ttk.Label(frame, text="Choose a video to start.", wraplength=460)
-        self.status.grid(row=4, column=0, columnspan=2, sticky="w")
+        self.status.grid(row=5, column=0, columnspan=2, sticky="w")
         self.progress = ttk.Progressbar(frame, maximum=1)
-        self.progress.grid(row=5, column=0, columnspan=2, pady=12, sticky="ew")
+        self.progress.grid(row=6, column=0, columnspan=2, pady=12, sticky="ew")
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=6, column=0, columnspan=2, sticky="e")
+        buttons.grid(row=7, column=0, columnspan=2, sticky="e")
         self.cancel_button = ttk.Button(buttons, text="Cancel", command=self.cancel.set)
         self.cancel_button.grid(row=0, column=0, padx=8)
         self.start_button = ttk.Button(buttons, text="Create looped video", command=self.start)
@@ -366,7 +474,7 @@ class App:
         self.running = running
         idle = "disabled" if running else "normal"
         for widget in (self.choose_button, self.folder_button,
-                       self.hours_box, self.minutes_box):
+                       self.hours_box, self.minutes_box, self.blend_box):
             widget.configure(state=idle)
         self.format_box.configure(state="disabled" if running else "readonly")
         self.start_button.configure(
@@ -398,11 +506,14 @@ class App:
         if folder:
             self.save_folder = Path(folder)
             self.folder_label.configure(text=shorten(str(self.save_folder)))
-            save_settings(self.save_folder, self.format.get())
+            self.remember()
 
-    def change_format(self, _event):
+    def remember(self):
+        save_settings(self.save_folder, self.format.get(), self.blend.get())
+
+    def change_option(self, *_):
         self.format_box.selection_clear()
-        save_settings(self.save_folder, self.format.get())
+        self.remember()
         self.update_summary()
 
     def target_format(self):
@@ -437,9 +548,8 @@ class App:
             text = (f"{format_time(self.info.seconds)} video, played about "
                     f"{target / self.info.seconds:.1f} times. ")
             target_format = self.target_format()
-            if (target_format and self.source.suffix.lower() != target_format.suffix
-                    and not all(self.info.fits(target_format))):
-                text += f"The clip will be converted to {self.format.get()} first."
+            if self.blend.get() or (target_format and not self.info.video_fits(target_format)):
+                text += "The file size depends on the clip."
             else:
                 size = estimated_size(self.source, self.info.seconds, target)
                 text += f"The new file will be about {format_size(size)}."
@@ -458,21 +568,21 @@ class App:
         target_format = self.target_format()
         suffix = target_format.suffix if target_format else self.source.suffix
         self.run(unused_path(self.save_folder, self.source.stem, suffix),
-                 target, target_format)
+                 target, target_format, self.blend.get())
 
-    def run(self, output, target, target_format):
+    def run(self, output, target, target_format, blend):
         self.cancel.clear()
         self.finished = None
         self.progress["value"] = 0
         self.set_running(True)
         self.status.configure(text="Starting…")
         threading.Thread(target=self.work,
-                         args=(output, target, target_format), daemon=True).start()
+                         args=(output, target, target_format, blend), daemon=True).start()
         self.root.after(100, self.poll)
 
-    def work(self, output, target, target_format):
+    def work(self, output, target, target_format, blend):
         try:
-            loop_video(self.source, output, target, target_format,
+            loop_video(self.source, output, target, target_format, blend,
                        lambda *progress: self.messages.put(("progress", progress)),
                        self.cancel)
             self.messages.put(("done", output))
